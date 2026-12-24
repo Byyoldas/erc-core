@@ -9,7 +9,7 @@
 //!
 //! All monetary Decimal values are serialised as strings for JSON safety.
 
-use crate::domain::entities::{RoleType, TripType};
+use crate::domain::entities::{FundingModel, RoleType, SalaryCurrency, TripType};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -40,6 +40,9 @@ pub struct ProjectConfigDto {
     pub call_opening_date: Option<String>,
     #[serde(default)]
     pub project_start_date: Option<String>,
+    /// Actual Cost vs Lump Sum. `#[serde(default)]` -> `LumpSum`.
+    #[serde(default)]
+    pub funding_model: FundingModel,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -50,6 +53,10 @@ pub struct PersonnelRoleInputDto {
     #[serde(with = "rust_decimal::serde::str")]
     #[cfg_attr(feature = "ts-rs", ts(type = "string"))]
     pub current_monthly_salary_try: Decimal,
+    /// Currency the salary above was entered in (`"TRY"` / `"EUR"`).
+    /// `#[serde(default)]` -> `TRY`.
+    #[serde(default)]
+    pub salary_currency: SalaryCurrency,
     #[serde(with = "rust_decimal::serde::str")]
     #[cfg_attr(feature = "ts-rs", ts(type = "string"))]
     pub fte_fraction: Decimal,
@@ -95,6 +102,19 @@ pub struct OtherCostInputDto {
     pub work_package_ids: Vec<u8>,
 }
 
+/// Input for one Category B (Subcontracting) item — same shape as
+/// `OtherCostInputDto`, entered item-by-item.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-rs", derive(ts_rs::TS), ts(export))]
+pub struct SubcontractingInputDto {
+    pub name: String,
+    #[serde(with = "rust_decimal::serde::str")]
+    #[cfg_attr(feature = "ts-rs", ts(type = "string"))]
+    pub amount_eur: Decimal,
+    pub notes: Option<String>,
+    pub work_package_ids: Vec<u8>,
+}
+
 /// A Work Package's share of some cost, used in per-WP breakdowns.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-rs", derive(ts_rs::TS), ts(export))]
@@ -115,6 +135,13 @@ pub struct RoleCostLineDto {
     pub is_active: bool,
     /// Number of months (0-12) of the role's Start/End Month period that fall in this year.
     pub active_months: u8,
+    /// Person-Months for this year (active_months x fte_fraction), rounded to
+    /// 1 decimal place, standard round-half-up — matching the EU Funding &
+    /// Tenders Portal's own Person-Months convention. `annual_cost_eur` is
+    /// computed from this rounded value, not the exact fractional one.
+    #[serde(with = "rust_decimal::serde::str")]
+    #[cfg_attr(feature = "ts-rs", ts(type = "string"))]
+    pub person_months: Decimal,
     #[serde(with = "rust_decimal::serde::str")]
     #[cfg_attr(feature = "ts-rs", ts(type = "string"))]
     pub monthly_salary_eur: Decimal,
@@ -130,11 +157,14 @@ pub struct PersonnelRoleDetailDto {
     pub id: Uuid,
     pub role_label: String,
     pub role_type: RoleType,
-    /// Current monthly gross salary in TRY (raw input, exposed for exports that
-    /// need to rebuild the salary-projection formula rather than a static total).
+    /// Current monthly gross salary, in `salary_currency` (raw input, exposed
+    /// for exports that need to rebuild the salary-projection formula rather
+    /// than a static total). Keeps its `_try` name for file compatibility.
     #[serde(with = "rust_decimal::serde::str")]
     #[cfg_attr(feature = "ts-rs", ts(type = "string"))]
     pub current_monthly_salary_try: Decimal,
+    /// Currency `current_monthly_salary_try` is expressed in.
+    pub salary_currency: SalaryCurrency,
     /// Per-role annual salary inflation rate (%), raw input (see above).
     #[serde(with = "rust_decimal::serde::str")]
     #[cfg_attr(feature = "ts-rs", ts(type = "string"))]
@@ -221,6 +251,19 @@ pub struct OtherCostItemDetailDto {
     #[cfg_attr(feature = "ts-rs", ts(type = "string"))]
     pub amount_eur: Decimal,
     pub is_cfs_item: bool,
+    pub notes: Option<String>,
+    pub work_package_ids: Vec<u8>,
+}
+
+/// One Category B (Subcontracting) item, for the expandable dashboard list.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-rs", derive(ts_rs::TS), ts(export))]
+pub struct SubcontractingItemDetailDto {
+    pub id: Uuid,
+    pub name: String,
+    #[serde(with = "rust_decimal::serde::str")]
+    #[cfg_attr(feature = "ts-rs", ts(type = "string"))]
+    pub amount_eur: Decimal,
     pub notes: Option<String>,
     pub work_package_ids: Vec<u8>,
 }
@@ -374,6 +417,7 @@ pub struct BudgetSummaryDto {
     pub equipment_detail: Vec<EquipmentItemDetailDto>,
     pub trip_detail: Vec<TripDetailDto>,
     pub other_cost_detail: Vec<OtherCostItemDetailDto>,
+    pub subcontracting_detail: Vec<SubcontractingItemDetailDto>,
 }
 
 /// Serialisable snapshot of the full project (for file I/O responses).

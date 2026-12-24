@@ -9,9 +9,12 @@
 //! `AppError::Validation(Vec<FieldError>)` with structured error detail.
 
 use crate::domain::dto::{
-    EquipmentItemInputDto, OtherCostInputDto, PersonnelRoleInputDto, TripInputDto,
+    EquipmentItemInputDto, OtherCostInputDto, PersonnelRoleInputDto, SubcontractingInputDto,
+    TripInputDto,
 };
-use crate::domain::entities::{OtherDirectCostItem, PersonnelRole, RoleType, TripType};
+use crate::domain::entities::{
+    FundingModel, OtherDirectCostItem, PersonnelRole, RoleType, SubcontractingItem, TripType,
+};
 use crate::error::{AppError, FieldError, ValidationErrors};
 use rust_decimal::Decimal;
 
@@ -72,7 +75,7 @@ pub fn validate_personnel_role(
     if dto.current_monthly_salary_try <= Decimal::ZERO {
         errors.push(FieldError::new(
             "current_monthly_salary_try",
-            "INVALID_SALARY_TRY",
+            "INVALID_SALARY",
             "Monthly salary must be greater than zero.",
         ));
     }
@@ -338,6 +341,54 @@ pub fn validate_other_cost(
     errors.into_result()
 }
 
+// ─── Subcontracting Validation ────────────────────────────────────────────────
+
+/// Validate a SubcontractingItem input — same rules as `validate_other_cost`
+/// (Category B items are entered item-by-item the same way C3 items are).
+pub fn validate_subcontracting_item(
+    dto: &SubcontractingInputDto,
+    work_package_count: u8,
+    _existing_items: &[SubcontractingItem],
+) -> Result<(), AppError> {
+    let mut errors = ValidationErrors::default();
+
+    if dto.name.trim().is_empty() {
+        errors.push(FieldError::new(
+            "name",
+            "REQUIRED",
+            "Item name is required.",
+        ));
+    }
+
+    if dto.amount_eur <= Decimal::ZERO {
+        errors.push(FieldError::new(
+            "amount_eur",
+            "INVALID_SUBCONTRACTING_AMOUNT",
+            "Amount must be greater than zero.",
+        ));
+    }
+
+    if dto.work_package_ids.is_empty() {
+        errors.push(FieldError::new(
+            "work_package_ids",
+            "NO_WORK_PACKAGE",
+            "At least one Work Package must be selected.",
+        ));
+    }
+    for &wp in &dto.work_package_ids {
+        if wp < 1 || wp > work_package_count {
+            errors.push(FieldError::new(
+                "work_package_ids",
+                "WP_OUT_OF_RANGE",
+                "Select valid Work Packages.",
+            ));
+            break;
+        }
+    }
+
+    errors.into_result()
+}
+
 // ─── Project Config Validation ────────────────────────────────────────────────
 
 /// Validate a ProjectConfig (PS-01 constraints).
@@ -352,15 +403,22 @@ pub fn validate_project_config(dto: &crate::domain::dto::ProjectConfigDto) -> Re
         ));
     }
 
-    if dto.work_package_count < 1 || dto.work_package_count > 10 {
+    // Actual Cost projects have no Work Packages of their own — the backend
+    // collapses them to one implicit WP — so whatever WP values the form
+    // carried (hidden or stale) are irrelevant and must not block saving.
+    let wp_checks_apply = dto.funding_model != FundingModel::ActualCost;
+
+    if wp_checks_apply && (dto.work_package_count < 1 || dto.work_package_count > 20) {
         errors.push(FieldError::new(
             "work_package_count",
             "INVALID_WP_COUNT",
-            "Number of Work Packages must be between 1 and 10.",
+            "Number of Work Packages must be between 1 and 20.",
         ));
     }
 
-    if !dto.work_package_start_months.is_empty() || !dto.work_package_end_months.is_empty() {
+    if wp_checks_apply
+        && (!dto.work_package_start_months.is_empty() || !dto.work_package_end_months.is_empty())
+    {
         if dto.work_package_start_months.len() != dto.work_package_count as usize
             || dto.work_package_end_months.len() != dto.work_package_count as usize
         {
@@ -467,6 +525,7 @@ mod tests {
         EquipmentItemInputDto, OtherCostInputDto, PersonnelRoleInputDto, ProjectConfigDto,
         TripInputDto,
     };
+    use crate::domain::entities::SalaryCurrency;
     use crate::domain::entities::{PersonnelRole, RoleType, TripType};
     use rust_decimal_macros::dec;
     use uuid::Uuid;
@@ -490,6 +549,7 @@ mod tests {
             rate_version_id: "v_from_2025_05_13".to_string(),
             call_opening_date: None,
             project_start_date: None,
+            funding_model: FundingModel::LumpSum,
         }
     }
 
@@ -506,6 +566,7 @@ mod tests {
             role_label: label.to_string(),
             role_type,
             current_monthly_salary_try: salary.parse().unwrap(),
+            salary_currency: SalaryCurrency::Try,
             fte_fraction: fte.parse().unwrap(),
             inflation_rate_pct: inflation.parse().unwrap(),
             start_month,
@@ -519,6 +580,7 @@ mod tests {
             role_label: label.to_string(),
             role_type,
             current_monthly_salary_try: dec!(100000),
+            salary_currency: SalaryCurrency::Try,
             fte_fraction: dec!(1),
             inflation_rate_pct: dec!(20),
             start_month: 1,
@@ -622,7 +684,7 @@ mod tests {
         assert!(has_field_error(
             &result,
             "current_monthly_salary_try",
-            "INVALID_SALARY_TRY"
+            "INVALID_SALARY"
         ));
     }
 
@@ -941,11 +1003,109 @@ mod tests {
         ));
     }
 
+    // ── validate_subcontracting_item tests ─────────────────────────────────────
+
+    #[test]
+    fn test_val_sub_valid_item() {
+        let dto = SubcontractingInputDto {
+            name: "Fieldwork subcontract".to_string(),
+            amount_eur: dec!(20000),
+            notes: None,
+            work_package_ids: vec![1],
+        };
+        assert!(validate_subcontracting_item(&dto, 3, &[]).is_ok());
+    }
+
+    #[test]
+    fn test_val_sub_empty_name_returns_error() {
+        let dto = SubcontractingInputDto {
+            name: "".to_string(),
+            amount_eur: dec!(500),
+            notes: None,
+            work_package_ids: vec![1],
+        };
+        assert!(has_field_error(
+            &validate_subcontracting_item(&dto, 3, &[]),
+            "name",
+            "REQUIRED"
+        ));
+    }
+
+    #[test]
+    fn test_val_sub_zero_amount_returns_error() {
+        let dto = SubcontractingInputDto {
+            name: "Item".to_string(),
+            amount_eur: dec!(0),
+            notes: None,
+            work_package_ids: vec![1],
+        };
+        assert!(has_field_error(
+            &validate_subcontracting_item(&dto, 3, &[]),
+            "amount_eur",
+            "INVALID_SUBCONTRACTING_AMOUNT"
+        ));
+    }
+
+    #[test]
+    fn test_val_sub_no_work_package_returns_error() {
+        let dto = SubcontractingInputDto {
+            name: "Item".to_string(),
+            amount_eur: dec!(1000),
+            notes: None,
+            work_package_ids: vec![],
+        };
+        assert!(has_field_error(
+            &validate_subcontracting_item(&dto, 3, &[]),
+            "work_package_ids",
+            "NO_WORK_PACKAGE"
+        ));
+    }
+
+    #[test]
+    fn test_val_sub_work_package_out_of_range_returns_error() {
+        let dto = SubcontractingInputDto {
+            name: "Item".to_string(),
+            amount_eur: dec!(1000),
+            notes: None,
+            work_package_ids: vec![9],
+        };
+        assert!(has_field_error(
+            &validate_subcontracting_item(&dto, 3, &[]),
+            "work_package_ids",
+            "WP_OUT_OF_RANGE"
+        ));
+    }
+
     // ── validate_project_config tests ──────────────────────────────────────────
 
     #[test]
     fn test_val_cfg_valid_5_year_project() {
         assert!(validate_project_config(&make_config_dto(5)).is_ok());
+    }
+
+    #[test]
+    fn test_val_cfg_actual_cost_ignores_work_package_fields() {
+        // Actual Cost has no Work Packages: stale/hidden WP values from the
+        // form (here an out-of-range count and a gap in coverage) must not
+        // block saving.
+        let mut dto = make_config_dto(5);
+        dto.funding_model = FundingModel::ActualCost;
+        dto.work_package_count = 99;
+        dto.work_package_start_months = vec![1];
+        dto.work_package_end_months = vec![6];
+        assert!(validate_project_config(&dto).is_ok());
+    }
+
+    #[test]
+    fn test_val_cfg_lump_sum_still_rejects_bad_work_package_count() {
+        let mut dto = make_config_dto(5);
+        dto.funding_model = FundingModel::LumpSum;
+        dto.work_package_count = 99;
+        assert!(has_field_error(
+            &validate_project_config(&dto),
+            "work_package_count",
+            "INVALID_WP_COUNT"
+        ));
     }
 
     #[test]
@@ -1002,9 +1162,9 @@ mod tests {
     }
 
     #[test]
-    fn test_val_cfg_wp_count_11_returns_error() {
+    fn test_val_cfg_wp_count_21_returns_error() {
         let mut dto = make_config_dto(5);
-        dto.work_package_count = 11;
+        dto.work_package_count = 21;
         assert!(has_field_error(
             &validate_project_config(&dto),
             "work_package_count",

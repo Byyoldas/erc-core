@@ -18,7 +18,7 @@ use crate::calculation::{
         aggregate_personnel_costs, allocate_personnel_cost_by_wp, calculate_personnel_cost_lines,
         WpCostAmount,
     },
-    salary_projection::{convert_try_to_eur, project_salary_chain},
+    salary_projection::{monthly_salary_to_eur, project_salary_chain},
     trip_cost::{
         aggregate_travel_costs, calculate_flat_trip_cost, calculate_itemized_trip_cost,
         TripCostResult,
@@ -86,8 +86,11 @@ pub fn calculate_budget_summary(
 
     for role in &project.personnel_roles {
         let inflation_pct = role.inflation_rate_pct;
-        let base_eur =
-            convert_try_to_eur(role.current_monthly_salary_try, project.config.try_eur_rate)?;
+        let base_eur = monthly_salary_to_eur(
+            role.current_monthly_salary_try,
+            role.salary_currency,
+            project.config.try_eur_rate,
+        )?;
         let projections = project_salary_chain(base_eur, inflation_pct, duration)?;
         let cost_lines = calculate_personnel_cost_lines(
             &projections,
@@ -113,6 +116,7 @@ pub fn calculate_budget_summary(
                 year: l.year,
                 is_active: l.is_active,
                 active_months: l.active_months,
+                person_months: l.person_months,
                 monthly_salary_eur: l.monthly_salary_eur,
                 annual_cost_eur: l.annual_cost_eur,
             })
@@ -123,6 +127,7 @@ pub fn calculate_budget_summary(
             role_label: role.role_label.clone(),
             role_type: role.role_type.clone(),
             current_monthly_salary_try: role.current_monthly_salary_try,
+            salary_currency: role.salary_currency,
             inflation_rate_pct: role.inflation_rate_pct,
             fte_fraction: role.fte_fraction,
             start_month: role.start_month,
@@ -289,9 +294,34 @@ pub fn calculate_budget_summary(
         })
         .collect();
 
+    // ── Step 4b: Subcontracting ──────────────────────────────────────────────
+
+    let category_b_total: Decimal = project
+        .subcontracting_items
+        .iter()
+        .map(|i| i.amount_eur)
+        .sum();
+
+    let subcontracting_wp_items: Vec<(Vec<u8>, Decimal)> = project
+        .subcontracting_items
+        .iter()
+        .map(|i| (i.work_package_ids.clone(), i.amount_eur))
+        .collect();
+
+    let subcontracting_detail: Vec<SubcontractingItemDetailDto> = project
+        .subcontracting_items
+        .iter()
+        .map(|i| SubcontractingItemDetailDto {
+            id: i.id,
+            name: i.name.clone(),
+            amount_eur: i.amount_eur,
+            notes: i.notes.clone(),
+            work_package_ids: i.work_package_ids.clone(),
+        })
+        .collect();
+
     // ── Step 5: Direct Totals ────────────────────────────────────────────────
 
-    let category_b_total = project.subcontracting.amount_eur;
     let total_direct = calculate_total_direct_costs(
         category_a_total,
         category_b_total,
@@ -335,10 +365,7 @@ pub fn calculate_budget_summary(
         &equipment_wp_items,
         &travel_wp_items,
         &other_cost_wp_items,
-        (
-            project.subcontracting.work_package_id,
-            project.subcontracting.amount_eur,
-        ),
+        &subcontracting_wp_items,
     )?;
 
     let wp_budgets: Vec<WpBudgetDto> = wp_budget_amounts
@@ -377,5 +404,6 @@ pub fn calculate_budget_summary(
         equipment_detail,
         trip_detail,
         other_cost_detail,
+        subcontracting_detail,
     })
 }
